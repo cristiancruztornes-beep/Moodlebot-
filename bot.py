@@ -244,12 +244,11 @@ async def process(event, url=None):
                 raw_urls.append((p.name, raw))
                 p.unlink()
 
-            saved = await asyncio.to_thread(m.save, ctx)
-            for name, raw in raw_urls:
-                links.append((name, m.direct_url(raw, saved)))
+            title = re.sub(r"\.\d{3}$", "", parts[0].name)
+            links, saved, note = await asyncio.to_thread(m.finalize, ctx, raw_urls, title)
             final = f"✅ Listo: {len(links)} archivo(s) subido(s)"
-            if not saved:
-                final += "\n⚠️ No pude confirmar el guardado; los enlaces son de borrador y caducan."
+            if note:
+                final += f"\n⚠️ {note}"
         except Cancelled:
             final = "🚫 Cancelado"
         except MoodleError as e:

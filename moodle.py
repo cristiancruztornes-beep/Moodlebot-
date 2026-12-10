@@ -1,13 +1,14 @@
-"""Cliente mínimo de Moodle: login, subida a 'Archivos privados' y enlaces directos.
+"""Cliente mínimo de Moodle.
 
-Dos métodos de subida:
-  1) Web service (si el servidor da token).
-  2) Formulario web de 'Archivos privados' (user/files.php), con varios
-     métodos de lectura para soportar versiones distintas de Moodle.
+Métodos de subida (se prueban en este orden):
+  1) Web service            -> si el servidor entrega token.
+  2) Archivos privados      -> user/files.php
+  3) Evidencias (Plan de aprendizaje) -> admin/tool/lp/user_evidence_edit.php
+Todos usan el mismo endpoint de subida (repository_ajax.php?action=upload).
 """
 import re
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -36,6 +37,7 @@ class Moodle:
         self.repo_id = repo_id
         self.token = None
         self.token_error = None
+        self.userid = None
         self.s = requests.Session()
         self.s.headers["User-Agent"] = UA
 
@@ -44,74 +46,74 @@ class Moodle:
         url = self.base + "login/index.php"
         r = self.s.get(url, timeout=30)
         soup = BeautifulSoup(r.text, "html.parser")
-        payload = {
-            "username": self.user,
-            "password": self.password,
-            "anchor": "",
-            "rememberusername": 1,
-        }
+        payload = {"username": self.user, "password": self.password,
+                   "anchor": "", "rememberusername": 1}
         lt = soup.find("input", attrs={"name": "logintoken"})
         if lt:
             payload["logintoken"] = lt["value"]
         r = self.s.post(url, data=payload, timeout=30)
         if "login/index.php" in r.url or "loginerrors" in r.text:
             raise MoodleError("Usuario o contraseña incorrectos")
+        self.userid = self._find_userid(r.text)
         self.token = self._get_token()
+
+    def _find_userid(self, html):
+        pats = [r'data-userid="(\d+)"', r'"userId"\s*:\s*"?(\d+)',
+                r'user/profile\.php\?id=(\d+)', r'user/edit\.php\?id=(\d+)']
+        for p in pats:
+            v = _first(p, html)
+            if v and v != "0":
+                return v
+        try:
+            r = self.s.get(self.base + "my/", timeout=30)
+            for p in pats:
+                v = _first(p, r.text)
+                if v and v != "0":
+                    return v
+        except Exception:
+            pass
+        return None
 
     def _get_token(self):
         try:
             r = self.s.post(
                 self.base + "login/token.php",
                 data={"username": self.user, "password": self.password,
-                      "service": "moodle_mobile_app"},
-                timeout=30,
-            )
+                      "service": "moodle_mobile_app"}, timeout=30)
             data = r.json()
             self.token_error = data.get("error")
             return data.get("token")
         except Exception:
             return None
 
-    # ---------- lectura de la página de archivos privados ----------
-    def _files_page(self):
-        r = self.s.get(self.base + "user/files.php", timeout=30)
-        if "login/index.php" in r.url:
-            raise MoodleError("La sesión no quedó iniciada")
-        return r
-
-    def prepare(self):
-        """Devuelve el contexto de subida (web service o formulario web)."""
-        if self.token:
-            return {"mode": "ws", "itemid": 0, "maxbytes": 0}
-
-        r = self._files_page()
+    # ---------- lectura de páginas con filemanager ----------
+    def _parse_fm(self, r, field):
+        """Extrae los datos de subida de una página con filemanager."""
         html = r.text
         soup = BeautifulSoup(html, "html.parser")
-
-        # itemid: el campo oculto del formulario es lo más fiable
-        inp = soup.find("input", attrs={"name": "files_filemanager"})
-        itemid = inp["value"] if inp and inp.get("value") else None
-        form = inp.find_parent("form") if inp else None
+        obj = soup.find("object")
+        itemid = None
+        if obj and obj.get("data"):
+            itemid = _first(r"itemid=(\d+)", obj["data"])
+        if not itemid:
+            inp = soup.find("input", attrs={"name": field})
+            itemid = inp["value"] if inp and (inp.get("value") or "").isdigit() else None
         itemid = itemid or _first(r'"itemid"\s*:\s*"?(\d+)', html)
 
-        # client_id
         fm = soup.find("div", class_="filemanager")
-        client_id = None
-        if fm and fm.get("id"):
-            client_id = fm["id"].replace("filemanager-", "")
-        client_id = client_id or _first(r'filemanager-([0-9a-f]{6,})', html) \
-            or _first(r'"client_id"\s*:\s*"([0-9a-f]+)"', html)
+        client_id = fm["id"].replace("filemanager-", "") if fm and fm.get("id") else None
+        client_id = (client_id or _first(r"filemanager-([0-9a-f]{6,})", html)
+                     or _first(r'"client_id"\s*:\s*"([0-9a-f]+)"', html))
 
-        # sesskey
         sk = soup.find("input", attrs={"name": "sesskey"})
         sesskey = sk["value"] if sk else _first(r'"sesskey"\s*:\s*"(\w+)"', html)
 
-        # contexto, límites y repositorio
-        ctx_id = (_first(r'ctx_id=(\d+)', html)
-                  or _first(r'"ctx_id"\s*:\s*"?(\d+)', html)
+        ctx_id = (_first(r"ctx_id=(\d+)", html) or _first(r'"ctx_id"\s*:\s*"?(\d+)', html)
                   or _first(r'"contextid"\s*:\s*"?(\d+)', html))
-        maxbytes = _first(r'"maxbytes"\s*:\s*"?(-?\d+)', html) or _first(r'maxbytes=(-?\d+)', html) or "-1"
-        areamax = _first(r'"areamaxbytes"\s*:\s*"?(-?\d+)', html) or _first(r'areamaxbytes=(-?\d+)', html) or "-1"
+        maxbytes = (_first(r'"maxbytes"\s*:\s*"?(-?\d+)', html)
+                    or _first(r"(?<![a-z])maxbytes=(-?\d+)", html) or "-1")
+        areamax = (_first(r'"areamaxbytes"\s*:\s*"?(-?\d+)', html)
+                   or _first(r"areamaxbytes=(-?\d+)", html) or "-1")
         if areamax == "0":
             areamax = "-1"
         repo = self.repo_id
@@ -124,60 +126,75 @@ class Moodle:
         missing = [n for n, v in (("itemid", itemid), ("client_id", client_id),
                                   ("sesskey", sesskey), ("ctx_id", ctx_id)) if not v]
         if missing:
-            raise MoodleError(
-                "No pude leer la página de 'Archivos privados' (faltan: "
-                + ", ".join(missing) + "). Usa /debug y mándame el archivo.")
+            raise MoodleError("faltan " + ", ".join(missing))
 
+        form = soup.find("input", attrs={"name": field})
+        form = form.find_parent("form") if form else None
         form_data = {}
         if form:
             for i in form.find_all("input"):
                 if i.get("name") and i.get("type") in (None, "hidden", "text"):
                     form_data[i["name"]] = i.get("value", "")
-        return {
-            "mode": "web",
-            "itemid": itemid,
-            "client_id": client_id,
-            "sesskey": sesskey,
-            "ctx_id": ctx_id,
-            "maxbytes_str": maxbytes,
-            "maxbytes": int(maxbytes),
-            "areamax": areamax,
-            "repo": repo,
-            "form": form_data,
-        }
+        return {"itemid": itemid, "client_id": client_id, "sesskey": sesskey,
+                "ctx_id": ctx_id, "maxbytes_str": maxbytes, "maxbytes": int(maxbytes),
+                "areamax": areamax, "repo": repo, "form": form_data}
+
+    def _prepare_private(self):
+        r = self.s.get(self.base + "user/files.php", timeout=30)
+        if r.status_code != 200 or "login/index.php" in r.url:
+            raise MoodleError(f"user/files.php no disponible (HTTP {r.status_code})")
+        ctx = self._parse_fm(r, "files_filemanager")
+        ctx["mode"] = "private"
+        return ctx
+
+    def _evidence_url(self):
+        return f"{self.base}admin/tool/lp/user_evidence_edit.php?userid={self.userid}"
+
+    def _prepare_evidence(self):
+        if not self.userid:
+            raise MoodleError("no pude detectar tu ID de usuario")
+        r = self.s.get(self._evidence_url(), timeout=30)
+        if r.status_code != 200 or "login/index.php" in r.url:
+            raise MoodleError(f"evidencias no disponible (HTTP {r.status_code})")
+        ctx = self._parse_fm(r, "files")
+        ctx["mode"] = "evidence"
+        return ctx
+
+    def prepare(self):
+        """Devuelve el contexto de subida usando el primer método que funcione."""
+        if self.token:
+            return {"mode": "ws", "itemid": 0, "maxbytes": 0}
+        errors = []
+        for fn, label in ((self._prepare_private, "Archivos privados"),
+                          (self._prepare_evidence, "Evidencias")):
+            try:
+                return fn()
+            except Exception as e:
+                errors.append(f"{label}: {e}")
+        raise MoodleError("Ningún método de subida funcionó → " + " | ".join(errors)
+                          + ". Usa /debug y mándame el archivo.")
 
     # ---------- subida ----------
     def upload(self, path, ctx, progress=None):
         """Sube un archivo al borrador. progress(bytes_enviados, total)."""
-        if ctx.get("mode") == "ws":
+        if ctx["mode"] == "ws":
             return self._upload_ws(path, ctx, progress)
         with open(path, "rb") as f:
             fields = {
                 "repo_upload_file": (path.name, f, "application/octet-stream"),
-                "title": "",
-                "author": "",
-                "license": "allrightsreserved",
-                "itemid": str(ctx["itemid"]),
-                "repo_id": str(ctx["repo"]),
-                "p": "",
-                "page": "",
-                "env": "filemanager",
-                "sesskey": ctx["sesskey"],
-                "client_id": ctx["client_id"],
-                "maxbytes": ctx["maxbytes_str"],
-                "areamaxbytes": ctx["areamax"],
-                "ctx_id": ctx["ctx_id"],
-                "savepath": "/",
+                "title": "", "author": "", "license": "allrightsreserved",
+                "itemid": str(ctx["itemid"]), "repo_id": str(ctx["repo"]),
+                "p": "", "page": "", "env": "filemanager",
+                "sesskey": ctx["sesskey"], "client_id": ctx["client_id"],
+                "maxbytes": ctx["maxbytes_str"], "areamaxbytes": ctx["areamax"],
+                "ctx_id": ctx["ctx_id"], "savepath": "/",
             }
             enc = MultipartEncoder(fields, boundary=uuid.uuid4().hex)
             mon = MultipartEncoderMonitor(
                 enc, lambda m: progress and progress(m.bytes_read, m.len))
-            r = self.s.post(
-                self.base + "repository/repository_ajax.php?action=upload",
-                data=mon,
-                headers={"Content-Type": enc.content_type},
-                timeout=None,
-            )
+            r = self.s.post(self.base + "repository/repository_ajax.php?action=upload",
+                            data=mon, headers={"Content-Type": enc.content_type},
+                            timeout=None)
         try:
             data = r.json()
         except Exception:
@@ -188,22 +205,14 @@ class Moodle:
 
     def _upload_ws(self, path, ctx, progress):
         with open(path, "rb") as f:
-            fields = {
-                "token": self.token,
-                "filearea": "draft",
-                "itemid": str(ctx["itemid"]),
-                "filepath": "/",
-                "file_1": (path.name, f, "application/octet-stream"),
-            }
+            fields = {"token": self.token, "filearea": "draft",
+                      "itemid": str(ctx["itemid"]), "filepath": "/",
+                      "file_1": (path.name, f, "application/octet-stream")}
             enc = MultipartEncoder(fields, boundary=uuid.uuid4().hex)
             mon = MultipartEncoderMonitor(
                 enc, lambda m: progress and progress(m.bytes_read, m.len))
-            r = self.s.post(
-                self.base + "webservice/upload.php",
-                data=mon,
-                headers={"Content-Type": enc.content_type},
-                timeout=None,
-            )
+            r = self.s.post(self.base + "webservice/upload.php", data=mon,
+                            headers={"Content-Type": enc.content_type}, timeout=None)
         try:
             data = r.json()
         except Exception:
@@ -215,23 +224,27 @@ class Moodle:
         return (f"{self.base}webservice/pluginfile.php/{item['contextid']}"
                 f"/user/draft/{item['itemid']}/{quote(item['filename'])}")
 
-    def save(self, ctx):
-        """Confirma el borrador para que los archivos queden en 'Archivos privados'."""
-        if ctx.get("mode") == "ws":
-            try:
-                r = self.s.post(
-                    self.base + "webservice/rest/server.php",
-                    data={"wstoken": self.token,
-                          "wsfunction": "core_user_add_user_private_files",
-                          "moodlewsrestformat": "json",
-                          "draftid": ctx["itemid"]},
-                    timeout=60,
-                )
+    # ---------- confirmar y obtener enlaces ----------
+    def finalize(self, ctx, uploaded, title):
+        """uploaded = [(nombre, url_borrador)]. Devuelve (enlaces, guardado, nota)."""
+        mode = ctx["mode"]
+        if mode == "evidence":
+            return self._finalize_evidence(ctx, uploaded, title)
+        saved = self._save_private(ctx)
+        links = [(n, self._direct(u, saved)) for n, u in uploaded]
+        note = "" if saved else "No pude confirmar el guardado; los enlaces son de borrador y caducan."
+        return links, saved, note
+
+    def _save_private(self, ctx):
+        try:
+            if ctx["mode"] == "ws":
+                r = self.s.post(self.base + "webservice/rest/server.php",
+                                data={"wstoken": self.token,
+                                      "wsfunction": "core_user_add_user_private_files",
+                                      "moodlewsrestformat": "json",
+                                      "draftid": ctx["itemid"]}, timeout=60)
                 res = r.json()
                 return not (isinstance(res, dict) and "exception" in res)
-            except Exception:
-                return False
-        try:
             data = dict(ctx.get("form") or {})
             data.setdefault("sesskey", ctx["sesskey"])
             data["files_filemanager"] = ctx["itemid"]
@@ -242,35 +255,74 @@ class Moodle:
         except Exception:
             return False
 
-    def direct_url(self, url, saved=True):
+    def _direct(self, url, saved=True):
         m = re.search(r"pluginfile\.php/(\d+)/user/(?:draft/(\d+)|private)/(.+)$", url)
         if not m:
             return url
         ctx_id, draft, name = m.group(1), m.group(2), m.group(3)
         area = "private" if saved else f"draft/{draft}"
-        out = f"{self.base}webservice/pluginfile.php/{ctx_id}/user/{area}/{name}"
-        if self.token:
-            out += "?token=" + self.token
-        return out
+        pre = "webservice/" if self.token else ""
+        out = f"{self.base}{pre}pluginfile.php/{ctx_id}/user/{area}/{name}"
+        return out + ("?token=" + self.token if self.token else "")
+
+    def _finalize_evidence(self, ctx, uploaded, title):
+        form = dict(ctx.get("form") or {})
+        form.update({
+            "userid": self.userid, "sesskey": ctx["sesskey"],
+            "_qf__tool_lp_form_user_evidence": 1,
+            "name": title, "description[text]": "", "description[format]": 1,
+            "url": "", "files": ctx["itemid"], "submitbutton": "Guardar cambios",
+        })
+        post_url = f"{self.base}admin/tool/lp/user_evidence_edit.php?id=&userid={self.userid}&return="
+        r = self.s.post(post_url, data=form, timeout=120)
+        eid = _first(r"[?&]id=(\d+)", r.url)
+        soup = BeautifulSoup(r.text, "html.parser")
+        found = {}
+        for a in soup.find_all("a", href=True):
+            if "pluginfile.php" in a["href"] and "userevidence" in a["href"]:
+                href = a["href"].split("?")[0]
+                found[href.rsplit("/", 1)[-1]] = a["href"]
+        links = []
+        for name, raw in uploaded:
+            q = quote(name)
+            url = found.get(q) or found.get(name)
+            if not url and eid:
+                cid = _first(r"pluginfile\.php/(\d+)/", " ".join(found.values())) or ctx["ctx_id"]
+                url = f"{self.base}pluginfile.php/{cid}/core_competency/userevidence/{eid}/{q}"
+            if url:
+                if self.token:
+                    url = url.replace("pluginfile.php", "webservice/pluginfile.php") + (
+                        ("&" if "?" in url else "?") + "token=" + self.token)
+                links.append((name, url))
+        if not eid or not links:
+            raise MoodleError("Subí el archivo pero no pude confirmar la evidencia")
+        return links, True, "Estos enlaces requieren tener la sesión de Moodle abierta en el navegador."
 
     # ---------- diagnóstico ----------
     def diagnose(self):
-        """Texto con lo que ve el bot en user/files.php (sin datos sensibles)."""
-        r = self.s.get(self.base + "user/files.php", timeout=30)
-        html = r.text
-        soup = BeautifulSoup(html, "html.parser")
-        out = [f"URL final: {r.url}", f"HTTP: {r.status_code}",
-               f"Título: {soup.title.string.strip() if soup.title and soup.title.string else '-'}",
-               f"Token web service: {'sí' if self.token else 'no (' + str(self.token_error) + ')'}",
-               f"input files_filemanager: {bool(soup.find('input', attrs={'name': 'files_filemanager'}))}",
-               f"div.filemanager: {bool(soup.find('div', class_='filemanager'))}",
-               f"<object>: {bool(soup.find('object'))}",
-               f"M.core_filepicker / form_filemanager: {'filemanager' in html}",
-               "", "--- Fragmentos ---"]
-        for kw in ("files_filemanager", "filemanager", "client_id", "itemid", "ctx_id", '"type":"upload"'):
-            for m in list(re.finditer(re.escape(kw), html))[:2]:
-                out.append(f"[{kw}] ..." + html[max(0, m.start() - 150): m.start() + 250].replace("\n", " ") + "...")
+        out = [f"userid detectado: {self.userid}",
+               f"Token web service: {'sí' if self.token else 'no (' + str(self.token_error) + ')'}"]
+        pages = [("Archivos privados", self.base + "user/files.php", "files_filemanager")]
+        if self.userid:
+            pages.append(("Evidencias", self._evidence_url(), "files"))
+        for label, url, field in pages:
+            r = self.s.get(url, timeout=30)
+            html = r.text
+            soup = BeautifulSoup(html, "html.parser")
+            out += ["", f"=== {label} ===", f"URL final: {r.url}", f"HTTP: {r.status_code}",
+                    f"Título: {soup.title.string.strip() if soup.title and soup.title.string else '-'}",
+                    f"input {field}: {bool(soup.find('input', attrs={'name': field}))}",
+                    f"div.filemanager: {bool(soup.find('div', class_='filemanager'))}",
+                    f"<object>: {bool(soup.find('object'))}"]
+            try:
+                p = self._parse_fm(r, field)
+                out.append(f"Lectura OK: itemid={p['itemid']} ctx={p['ctx_id']} repo={p['repo']} maxbytes={p['maxbytes']}")
+            except Exception as e:
+                out.append(f"Lectura FALLÓ: {e}")
+            if r.status_code == 200:
+                for kw in ("itemid", "client_id", "ctx_id", '"type":"upload"'):
+                    for m in list(re.finditer(re.escape(kw), html))[:1]:
+                        out.append(f"[{kw}] ..." + html[max(0, m.start() - 120): m.start() + 200].replace("\n", " ") + "...")
         text = "\n".join(out)
         text = re.sub(r'(sesskey["=:\s\']+)\w+', r"\1XXXX", text)
-        text = re.sub(r"token=\w+", "token=XXXX", text)
-        return text
+        return re.sub(r"token=\w+", "token=XXXX", text)
