@@ -24,6 +24,7 @@ class Moodle:
         self.password = password
         self.repo_id = repo_id
         self.token = None
+        self.token_error = None
         self.s = requests.Session()
         self.s.headers["User-Agent"] = UA
 
@@ -54,19 +55,25 @@ class Moodle:
                       "service": "moodle_mobile_app"},
                 timeout=30,
             )
-            return r.json().get("token")
+            data = r.json()
+            self.token_error = data.get("error")
+            return data.get("token")
         except Exception:
             return None
 
     # ---------- subida ----------
     def prepare(self):
-        """Abre 'Archivos privados' y devuelve el contexto del área de borrador."""
+        """Devuelve el contexto de subida. Usa el web service si hay token."""
+        if self.token:
+            return {"mode": "ws", "itemid": 0, "maxbytes": 0}
         r = self.s.get(self.base + "user/files.php", timeout=30)
         soup = BeautifulSoup(r.text, "html.parser")
         obj = soup.find("object", attrs={"type": "text/html"})
         fm = soup.find("div", {"class": "filemanager"})
         if not obj or not fm:
-            raise MoodleError("No pude abrir 'Archivos privados' (sesión o permisos)")
+            raise MoodleError(
+                "No pude abrir 'Archivos privados' y tampoco obtuve token del web service "
+                f"({self.token_error or 'sin respuesta'}). Página final: {r.url}")
         q = {k: v[0] for k, v in parse_qs(urlparse(obj["data"]).query).items()}
         sk = soup.find("input", attrs={"name": "sesskey"})
         if sk:
@@ -91,6 +98,8 @@ class Moodle:
 
     def upload(self, path, ctx, progress=None):
         """Sube un archivo al borrador. progress(bytes_enviados, total)."""
+        if ctx.get("mode") == "ws":
+            return self._upload_ws(path, ctx, progress)
         q = ctx["q"]
         with open(path, "rb") as f:
             fields = {
@@ -131,8 +140,51 @@ class Moodle:
             raise MoodleError(str(data["error"]))
         return data["url"].replace("\\", "")
 
+    def _upload_ws(self, path, ctx, progress):
+        with open(path, "rb") as f:
+            fields = {
+                "token": self.token,
+                "filearea": "draft",
+                "itemid": str(ctx["itemid"]),
+                "filepath": "/",
+                "file_1": (path.name, f, "application/octet-stream"),
+            }
+            enc = MultipartEncoder(fields, boundary=uuid.uuid4().hex)
+            mon = MultipartEncoderMonitor(
+                enc, lambda m: progress and progress(m.bytes_read, m.len))
+            r = self.s.post(
+                self.base + "webservice/upload.php",
+                data=mon,
+                headers={"Content-Type": enc.content_type},
+                timeout=None,
+            )
+        try:
+            data = r.json()
+        except Exception:
+            raise MoodleError(f"Respuesta inválida de upload.php (HTTP {r.status_code})")
+        if isinstance(data, dict):
+            raise MoodleError(data.get("error") or data.get("message") or str(data))
+        item = data[0]
+        ctx["itemid"] = item["itemid"]
+        return (f"{self.base}webservice/pluginfile.php/{item['contextid']}"
+                f"/user/draft/{item['itemid']}/{quote(item['filename'])}")
+
     def save(self, ctx):
         """Confirma el borrador para que los archivos queden en 'Archivos privados'."""
+        if ctx.get("mode") == "ws":
+            try:
+                r = self.s.post(
+                    self.base + "webservice/rest/server.php",
+                    data={"wstoken": self.token,
+                          "wsfunction": "core_user_add_user_private_files",
+                          "moodlewsrestformat": "json",
+                          "draftid": ctx["itemid"]},
+                    timeout=60,
+                )
+                res = r.json()
+                return not (isinstance(res, dict) and "exception" in res)
+            except Exception:
+                return False
         try:
             r = self.s.post(
                 self.base + "user/files.php",
