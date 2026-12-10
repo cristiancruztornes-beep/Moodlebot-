@@ -1,0 +1,440 @@
+import asyncio
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+import uuid
+from collections import defaultdict
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import aiohttp
+from aiohttp import web
+from telethon import Button, TelegramClient, events
+from telethon.sessions import StringSession
+
+from moodle import Moodle, MoodleError
+
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+ADMIN = os.environ.get("ADMIN", "").lstrip("@").lower()  # username o ID numérico
+DATA_DIR = Path(os.environ.get("DATA_DIR", "."))
+DEFAULT_PART_MB = int(os.environ.get("PART_MB", "100"))
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+
+client = TelegramClient(StringSession(), API_ID, API_HASH)
+client.parse_mode = None
+
+
+# ---------------------------------------------------------------- base de datos
+class DB:
+    def __init__(self, path):
+        self.path = path
+        self.data = {"users": {}, "allowed": []}
+        if path.exists():
+            self.data = json.loads(path.read_text())
+
+    def save(self):
+        self.path.write_text(json.dumps(self.data, indent=1))
+
+    def get(self, uid):
+        return self.data["users"].get(str(uid))
+
+    def set(self, uid, **kw):
+        u = self.data["users"].setdefault(str(uid), {"repo": 4, "part_mb": DEFAULT_PART_MB})
+        u.update(kw)
+        self.save()
+
+    def delete(self, uid):
+        self.data["users"].pop(str(uid), None)
+        self.save()
+
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+db = DB(DATA_DIR / "database.json")
+
+
+def is_admin(sender):
+    return ADMIN and ADMIN in {(sender.username or "").lower(), str(sender.id)}
+
+
+def is_allowed(sender):
+    if is_admin(sender):
+        return True
+    keys = {(sender.username or "").lower(), str(sender.id)}
+    return bool(keys & set(db.data["allowed"]))
+
+
+# ---------------------------------------------------------------- utilidades
+class Cancelled(Exception):
+    pass
+
+
+def fmt_size(n):
+    n = float(n)
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {u}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def bar(pct, w=12):
+    f = int(w * pct / 100)
+    return "█" * f + "░" * (w - f)
+
+
+class Job:
+    def __init__(self):
+        self.id = uuid.uuid4().hex[:8]
+        self.cancelled = False
+        self.done = False
+        self.phase = "⏳ Iniciando"
+        self.name = ""
+        self.cur = 0
+        self.total = 0
+        self.t0 = time.time()
+        self.extra = ""
+
+    def start(self, phase, name, total=0):
+        self.phase, self.name, self.cur, self.total = phase, name, 0, total
+        self.t0 = time.time()
+
+    def set(self, cur, total=None):
+        if self.cancelled:
+            raise Cancelled()
+        self.cur = cur
+        if total:
+            self.total = total
+
+    def render(self):
+        speed = self.cur / max(time.time() - self.t0, 0.1)
+        if self.total:
+            pct = self.cur * 100 / self.total
+            eta = (self.total - self.cur) / speed if speed else 0
+            body = (f"{bar(pct)} {pct:.1f}%\n"
+                    f"{fmt_size(self.cur)} / {fmt_size(self.total)}\n"
+                    f"⚡ {fmt_size(speed)}/s · ⏱ {int(eta)}s")
+        else:
+            body = f"{fmt_size(self.cur)} · ⚡ {fmt_size(speed)}/s"
+        return f"{self.phase}\n📄 {self.name}\n{body}{self.extra}"
+
+
+jobs = {}
+locks = defaultdict(asyncio.Lock)
+
+
+async def ticker(msg, job):
+    last = None
+    while not job.done:
+        text = job.render()
+        if text != last:
+            try:
+                await msg.edit(text, buttons=[Button.inline("❌ Cancelar", f"c:{job.id}".encode())])
+                last = text
+            except Exception:
+                pass
+        await asyncio.sleep(3)
+
+
+# ---------------------------------------------------------------- descarga / corte
+def name_from_response(r, url):
+    cd = r.headers.get("Content-Disposition", "")
+    m = re.search(r"filename\*=UTF-8''([^;]+)", cd) or re.search(r'filename="?([^";]+)"?', cd)
+    name = unquote(m.group(1)) if m else unquote(Path(urlparse(str(r.url)).path).name)
+    name = re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "archivo"
+    return name
+
+
+async def download_url(url, dest, job):
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": UA}) as s:
+        async with s.get(url, allow_redirects=True) as r:
+            r.raise_for_status()
+            name = name_from_response(r, url)
+            path = dest / name
+            job.start("⬇️ Descargando", name, r.content_length or 0)
+            done = 0
+            with open(path, "wb") as f:
+                async for chunk in r.content.iter_chunked(1 << 20):
+                    f.write(chunk)
+                    done += len(chunk)
+                    job.set(done)
+    return path
+
+
+def split_file(path, part_size, job):
+    if path.stat().st_size <= part_size:
+        return [path]
+    parts = []
+    i = 1
+    with open(path, "rb") as src:
+        while True:
+            p = path.with_name(f"{path.name}.{i:03d}")
+            written = 0
+            with open(p, "wb") as out:
+                while written < part_size:
+                    data = src.read(min(8 << 20, part_size - written))
+                    if not data:
+                        break
+                    out.write(data)
+                    written += len(data)
+            if written == 0:
+                p.unlink()
+                break
+            parts.append(p)
+            i += 1
+            if written < part_size:
+                break
+    path.unlink()
+    return parts
+
+
+# ---------------------------------------------------------------- flujo principal
+async def process(event, url=None):
+    uid = event.sender_id
+    user = db.get(uid)
+    if not user or "host" not in user:
+        await event.reply("Primero inicia sesión:\n/login <host> <usuario> <contraseña>")
+        return
+
+    async with locks[uid]:
+        job = Job()
+        jobs[job.id] = job
+        status = await event.reply("⏳ Iniciando...",
+                                   buttons=[Button.inline("❌ Cancelar", f"c:{job.id}".encode())])
+        tick = asyncio.create_task(ticker(status, job))
+        workdir = Path(tempfile.mkdtemp(prefix="job_"))
+        final = ""
+        links = []
+        try:
+            # 1) obtener el archivo
+            if url:
+                path = await download_url(url, workdir, job)
+            else:
+                media = event.message.file
+                name = (media.name if media and media.name else f"{event.id}{media.ext or ''}")
+                job.start("⬇️ Descargando de Telegram", name, media.size or 0)
+                path = Path(await event.message.download_media(
+                    file=str(workdir / name),
+                    progress_callback=lambda c, t: job.set(c, t)))
+
+            # 2) conectar a Moodle
+            job.start("🔐 Conectando a Moodle", path.name)
+            m = Moodle(user["host"], user["user"], user["password"], user.get("repo", 4))
+            await asyncio.to_thread(m.login)
+            ctx = await asyncio.to_thread(m.prepare)
+
+            # 3) cortar si hace falta
+            part_size = user.get("part_mb", DEFAULT_PART_MB) * 1024 * 1024
+            if ctx["maxbytes"] > 0:
+                part_size = min(part_size, ctx["maxbytes"] - 1024)
+            job.start("✂️ Preparando", path.name)
+            parts = await asyncio.to_thread(split_file, path, part_size, job)
+
+            # 4) subir
+            raw_urls = []
+            for i, p in enumerate(parts, 1):
+                job.start(f"☁️ Subiendo {i}/{len(parts)}", p.name, p.stat().st_size)
+                raw = await asyncio.to_thread(
+                    m.upload, p, ctx, lambda c, t: job.set(c, t))
+                raw_urls.append((p.name, raw))
+                p.unlink()
+
+            saved = await asyncio.to_thread(m.save, ctx)
+            for name, raw in raw_urls:
+                links.append((name, m.direct_url(raw, saved)))
+            final = f"✅ Listo: {len(links)} archivo(s) subido(s)"
+            if not saved:
+                final += "\n⚠️ No pude confirmar el guardado; los enlaces son de borrador y caducan."
+        except Cancelled:
+            final = "🚫 Cancelado"
+        except MoodleError as e:
+            final = f"❌ Moodle: {e}"
+        except Exception as e:
+            final = f"❌ Error: {type(e).__name__}: {e}"
+        finally:
+            job.done = True
+            tick.cancel()
+            jobs.pop(job.id, None)
+            shutil.rmtree(workdir, ignore_errors=True)
+
+        try:
+            await status.edit(final, buttons=None)
+        except Exception:
+            pass
+        if links:
+            text = "\n\n".join(f"📄 {n}\n{u}" for n, u in links)
+            if len(text) < 3500:
+                await event.reply(text)
+            else:
+                f = DATA_DIR / f"links_{uuid.uuid4().hex[:6]}.txt"
+                f.write_text("\n".join(u for _, u in links))
+                await event.reply("🔗 Enlaces:", file=str(f))
+                f.unlink()
+
+
+# ---------------------------------------------------------------- comandos
+HELP = (
+    "🤖 Bot de subidas a Moodle\n\n"
+    "Envíame un enlace directo o un archivo y lo subo a tu Moodle.\n\n"
+    "/login <host> <usuario> <contraseña>\n"
+    "/logout – borrar tus credenciales\n"
+    "/me – ver tu configuración\n"
+    "/repo <n> – ID del repositorio (por defecto 4)\n"
+    "/zips <MB> – tamaño de cada parte (por defecto 100)\n"
+    "\nAdmin: /add <usuario> · /ban <usuario>"
+)
+
+
+def allowed_only(handler):
+    async def wrapper(event):
+        sender = await event.get_sender()
+        if not is_allowed(sender):
+            return
+        await handler(event, sender)
+    return wrapper
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/(start|help)"))
+@allowed_only
+async def cmd_help(event, sender):
+    await event.reply(HELP)
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/login\s+(\S+)\s+(\S+)\s+(.+)$"))
+@allowed_only
+async def cmd_login(event, sender):
+    host, usr, pwd = event.pattern_match.groups()
+    try:
+        await event.delete()  # borra el mensaje con la contraseña
+    except Exception:
+        pass
+    msg = await client.send_message(event.chat_id, "🔐 Probando credenciales...")
+    try:
+        m = Moodle(host, usr, pwd.strip())
+        await asyncio.to_thread(m.login)
+        await asyncio.to_thread(m.prepare)
+    except Exception as e:
+        await msg.edit(f"❌ No pude iniciar sesión: {e}")
+        return
+    db.set(sender.id, host=host, user=usr, password=pwd.strip())
+    await msg.edit("✅ Sesión guardada. Ya puedes enviarme enlaces o archivos.")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/logout"))
+@allowed_only
+async def cmd_logout(event, sender):
+    db.delete(sender.id)
+    await event.reply("🗑 Credenciales borradas.")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/me"))
+@allowed_only
+async def cmd_me(event, sender):
+    u = db.get(sender.id)
+    if not u or "host" not in u:
+        await event.reply("Sin sesión. Usa /login")
+        return
+    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/repo\s+(\d+)"))
+@allowed_only
+async def cmd_repo(event, sender):
+    db.set(sender.id, repo=int(event.pattern_match.group(1)))
+    await event.reply("✅ Repo ID actualizado")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/zips\s+(\d+)"))
+@allowed_only
+async def cmd_zips(event, sender):
+    db.set(sender.id, part_mb=max(1, int(event.pattern_match.group(1))))
+    await event.reply("✅ Tamaño de partes actualizado")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/(add|ban)\s+@?(\S+)"))
+async def cmd_admin(event):
+    sender = await event.get_sender()
+    if not is_admin(sender):
+        return
+    action, who = event.pattern_match.groups()
+    who = who.lower()
+    lst = db.data["allowed"]
+    if action == "add" and who not in lst:
+        lst.append(who)
+    elif action == "ban" and who in lst:
+        lst.remove(who)
+    db.save()
+    await event.reply("✅ Hecho")
+
+
+URL_RE = re.compile(r"https?://\S+")
+
+
+@client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private and not (e.raw_text or "").startswith("/")))
+async def on_message(event):
+    sender = await event.get_sender()
+    if not is_allowed(sender):
+        return
+    if event.message.file:
+        await process(event)
+        return
+    for url in URL_RE.findall(event.raw_text or ""):
+        await process(event, url)
+
+
+@client.on(events.CallbackQuery(pattern=rb"c:(\w+)"))
+async def on_cancel(event):
+    job = jobs.get(event.pattern_match.group(1).decode())
+    if job:
+        job.cancelled = True
+        await event.answer("Cancelando...")
+    else:
+        await event.answer("Ya terminó")
+
+
+async def health(request):
+    return web.Response(text="ok")
+
+
+async def start_web():
+    """Servidor HTTP mínimo: Render lo exige en los Web Services."""
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "10000"))
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    print(f"Web escuchando en el puerto {port}")
+
+
+async def keep_alive():
+    """Se llama a sí mismo cada 10 min para que el plan gratis no se duerma."""
+    url = os.environ.get("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+    while True:
+        await asyncio.sleep(600)
+        try:
+            async with aiohttp.ClientSession() as s:
+                await s.get(url + "/health", timeout=aiohttp.ClientTimeout(total=20))
+        except Exception:
+            pass
+
+
+async def main():
+    await start_web()
+    asyncio.create_task(keep_alive())
+    await client.start(bot_token=BOT_TOKEN)
+    me = await client.get_me()
+    print(f"Bot listo: @{me.username}")
+    await client.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
