@@ -286,6 +286,7 @@ HELP = (
     "/me – ver tu configuración\n"
     "/repo <n> – ID del repositorio (por defecto 4)\n"
     "/zips <MB> – tamaño de cada parte (por defecto 100)\n"
+    "/debug – diagnóstico de tu Moodle\n"
     "\nAdmin: /add <usuario> · /ban <usuario>"
 )
 
@@ -317,12 +318,30 @@ async def cmd_login(event, sender):
     try:
         m = Moodle(host, usr, pwd.strip())
         await asyncio.to_thread(m.login)
-        await asyncio.to_thread(m.prepare)
     except Exception as e:
         await msg.edit(f"❌ No pude iniciar sesión: {e}")
         return
     db.set(sender.id, host=host, user=usr, password=pwd.strip())
     await msg.edit("✅ Sesión guardada. Ya puedes enviarme enlaces o archivos.")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/debug"))
+@allowed_only
+async def cmd_debug(event, sender):
+    u = db.get(sender.id)
+    if not u or "host" not in u:
+        await event.reply("Primero haz /login")
+        return
+    try:
+        m = Moodle(u["host"], u["user"], u["password"], u.get("repo", 4))
+        await asyncio.to_thread(m.login)
+        text = await asyncio.to_thread(m.diagnose)
+    except Exception as e:
+        text = f"Error: {e}"
+    f = DATA_DIR / f"debug_{uuid.uuid4().hex[:6]}.txt"
+    f.write_text(text)
+    await event.reply("🔧 Diagnóstico:", file=str(f))
+    f.unlink()
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/logout"))
