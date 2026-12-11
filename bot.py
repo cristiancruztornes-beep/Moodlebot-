@@ -280,7 +280,7 @@ async def get_session(uid, user):
     m = Moodle(user["host"], user["user"], user["password"], user.get("repo", 4))
     await asyncio.to_thread(m.login)
     ctx = await asyncio.to_thread(m.prepare, mode)
-    if ctx["mode"] == "profile":
+    if ctx["mode"] in ("profile", "calendar"):
         s = {"m": m, "ctx": ctx, "mode": mode, "t": time.time(), "names": []}
         sessions[uid] = s
         return m, ctx, s
@@ -375,7 +375,7 @@ async def process(event, url=None):
                              for (n, u), (_, p) in zip(direct, prox)]
                 if how != "directo" and ctx["mode"] == "evidence":
                     note = ""
-            if ctx["mode"] in ("profile", "evidence"):
+            if ctx["mode"] in ("profile", "calendar", "evidence"):
                 entry = {
                     "id": uuid.uuid4().hex[:6], "title": title, "mode": ctx["mode"],
                     "t": time.time(), "itemid": ctx["itemid"],
@@ -429,7 +429,7 @@ HELP = (
     "/me – ver tu configuración\n"
     "/repo <n> – ID del repositorio (por defecto 4)\n"
     "/zips <MB> – tamaño de cada parte (por defecto 100)\n"
-    "/modo <auto|perfil|privado|evidencia> – dónde sube\n"
+    "/modo <auto|perfil|calendario|privado|evidencia> – dónde sube\n"
     "/enlaces <directo|proxy|ambos> – tipo de enlace de descarga\n"
     "/archivos – ver y eliminar lo que subiste\n"
     "/debug – diagnóstico de tu Moodle\n"
@@ -514,7 +514,7 @@ async def cmd_repo(event, sender):
     await event.reply("✅ Repo ID actualizado")
 
 
-@client.on(events.NewMessage(incoming=True, pattern=r"^/modo\s+(auto|perfil|privado|evidencia)"))
+@client.on(events.NewMessage(incoming=True, pattern=r"^/modo\s+(auto|perfil|calendario|privado|evidencia)"))
 @allowed_only
 async def cmd_modo(event, sender):
     db.set(sender.id, mode=event.pattern_match.group(1))

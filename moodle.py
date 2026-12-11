@@ -5,6 +5,7 @@ Métodos de subida (se prueban en este orden):
   2) Archivos privados      -> user/files.php
   3) Evidencias (Plan de aprendizaje) -> admin/tool/lp/user_evidence_edit.php
   4) Perfil (borrador de la foto de perfil) -> user/edit.php
+  5) Calendario (borrador de "importar calendario") -> calendar/import.php
 Todos usan el mismo endpoint de subida (repository_ajax.php?action=upload).
 """
 import re
@@ -89,9 +90,14 @@ class Moodle:
 
     # ---------- lectura de páginas con filemanager ----------
     def _parse_fm(self, r, field):
-        """Extrae los datos de subida de una página con filemanager."""
+        """Extrae los datos de subida de una página con filemanager o filepicker."""
         html = r.text
         soup = BeautifulSoup(html, "html.parser")
+        Q = r'\\?"'  # comilla normal o escapada (\")
+
+        def js(key, val):
+            return Q + key + Q + r"\s*:\s*" + val
+
         obj = soup.find("object")
         itemid = None
         if obj and obj.get("data"):
@@ -99,27 +105,29 @@ class Moodle:
         if not itemid:
             inp = soup.find("input", attrs={"name": field})
             itemid = inp["value"] if inp and (inp.get("value") or "").isdigit() else None
-        itemid = itemid or _first(r'"itemid"\s*:\s*"?(\d+)', html)
+        itemid = itemid or _first(js("itemid", r'\\?"?(\d+)'), html)
 
         fm = soup.find("div", class_="filemanager")
         client_id = fm["id"].replace("filemanager-", "") if fm and fm.get("id") else None
         client_id = (client_id or _first(r"filemanager-([0-9a-f]{6,})", html)
-                     or _first(r'"client_id"\s*:\s*"([0-9a-f]+)"', html))
+                     or _first(js("client_id", Q + r"([0-9a-f]+)"), html))
 
         sk = soup.find("input", attrs={"name": "sesskey"})
-        sesskey = sk["value"] if sk else _first(r'"sesskey"\s*:\s*"(\w+)"', html)
+        sesskey = sk["value"] if sk else _first(js("sesskey", Q + r"(\w+)"), html)
 
-        ctx_id = (_first(r"ctx_id=(\d+)", html) or _first(r'"ctx_id"\s*:\s*"?(\d+)', html)
-                  or _first(r'"contextid"\s*:\s*"?(\d+)', html))
-        maxbytes = (_first(r'"maxbytes"\s*:\s*"?(-?\d+)', html)
+        ctx_id = (_first(r"ctx_id=(\d+)", html) or _first(js("ctx_id", r'\\?"?(\d+)'), html)
+                  or _first(js("contextid", r'\\?"?(\d+)'), html))
+        maxbytes = (_first(js("maxbytes", r'\\?"?(-?\d+)'), html)
                     or _first(r"(?<![a-z])maxbytes=(-?\d+)", html) or "-1")
-        areamax = (_first(r'"areamaxbytes"\s*:\s*"?(-?\d+)', html)
+        areamax = (_first(js("areamaxbytes", r'\\?"?(-?\d+)'), html)
                    or _first(r"areamaxbytes=(-?\d+)", html) or "-1")
         if areamax == "0":
             areamax = "-1"
+        env = ("filepicker" if re.search(r"env=filepicker|" + js("env", Q + "filepicker"), html)
+               else "filemanager")
         repo = self.repo_id
-        for m in re.finditer(r'"type"\s*:\s*"upload"', html):
-            found = re.findall(r'"id"\s*:\s*"?(\d+)', html[max(0, m.start() - 500):m.start()])
+        for m in re.finditer(js("type", Q + "upload" + Q), html):
+            found = re.findall(js("id", r'\\?"?(\d+)'), html[max(0, m.start() - 500):m.start()])
             if found:
                 repo = int(found[-1])
                 break
@@ -138,7 +146,7 @@ class Moodle:
                     form_data[i["name"]] = i.get("value", "")
         return {"itemid": itemid, "client_id": client_id, "sesskey": sesskey,
                 "ctx_id": ctx_id, "maxbytes_str": maxbytes, "maxbytes": int(maxbytes),
-                "areamax": areamax, "repo": repo, "form": form_data}
+                "areamax": areamax, "repo": repo, "env": env, "form": form_data}
 
     def _prepare_private(self):
         r = self.s.get(self.base + "user/files.php", timeout=30)
@@ -171,14 +179,23 @@ class Moodle:
         ctx["mode"] = "profile"
         return ctx
 
+    def _prepare_calendar(self):
+        r = self.s.get(self.base + "calendar/import.php", timeout=30)
+        if r.status_code != 200 or "login/index.php" in r.url:
+            raise MoodleError(f"importar calendario no disponible (HTTP {r.status_code})")
+        ctx = self._parse_fm(r, "importfile")
+        ctx["mode"] = "calendar"
+        return ctx
+
     def prepare(self, mode="auto"):
         """Devuelve el contexto de subida. mode: auto | perfil | privado | evidencia."""
         if self.token and mode == "auto":
             return {"mode": "ws", "itemid": 0, "maxbytes": 0}
         methods = {"privado": (self._prepare_private, "Archivos privados"),
                    "evidencia": (self._prepare_evidence, "Evidencias"),
-                   "perfil": (self._prepare_profile, "Perfil")}
-        order = [mode] if mode in methods else ["privado", "evidencia", "perfil"]
+                   "perfil": (self._prepare_profile, "Perfil"),
+                   "calendario": (self._prepare_calendar, "Calendario")}
+        order = [mode] if mode in methods else ["privado", "evidencia", "perfil", "calendario"]
         errors = []
         for key in order:
             fn, label = methods[key]
@@ -199,7 +216,7 @@ class Moodle:
                 "repo_upload_file": (path.name, f, "application/octet-stream"),
                 "title": "", "author": "", "license": "allrightsreserved",
                 "itemid": str(ctx["itemid"]), "repo_id": str(ctx["repo"]),
-                "p": "", "page": "", "env": "filemanager",
+                "p": "", "page": "", "env": ctx.get("env", "filemanager"),
                 "sesskey": ctx["sesskey"], "client_id": ctx["client_id"],
                 "maxbytes": ctx["maxbytes_str"], "areamaxbytes": ctx["areamax"],
                 "ctx_id": ctx["ctx_id"], "savepath": "/",
@@ -247,10 +264,11 @@ class Moodle:
         mode = ctx["mode"]
         if mode == "evidence":
             return self._finalize_evidence(ctx, uploaded, title)
-        if mode == "profile":
-            # Se queda como borrador (no se toca tu foto de perfil)
+        if mode in ("profile", "calendar"):
+            # Se queda como borrador (no se guarda ningún formulario)
+            donde = "tu perfil" if mode == "profile" else "el calendario"
             return (list(uploaded), True,
-                    "Los archivos quedan como borrador de tu perfil y Moodle los borra a los pocos días.")
+                    f"Los archivos quedan como borrador de {donde} y Moodle los borra a los pocos días.")
         saved = self._save_private(ctx)
         links = [(n, self._direct(u, saved)) for n, u in uploaded]
         note = "" if saved else "No pude confirmar el guardado; los enlaces son de borrador y caducan."
@@ -330,7 +348,7 @@ class Moodle:
         try:
             if e["mode"] == "evidence":
                 return self._delete_evidence(e)
-            if e["mode"] == "profile":
+            if e["mode"] in ("profile", "calendar"):
                 return self._delete_profile(e)
         except Exception as ex:
             return False, f"{type(ex).__name__}: {ex}"
@@ -369,7 +387,9 @@ class Moodle:
             return None
 
     def _delete_profile(self, e):
-        sk = self._sesskey_from(f"{self.base}user/edit.php?id={self.userid}&returnto=profile")
+        page = (f"{self.base}calendar/import.php" if e["mode"] == "calendar"
+                else f"{self.base}user/edit.php?id={self.userid}&returnto=profile")
+        sk = self._sesskey_from(page)
         if not sk:
             return False, "No pude obtener el sesskey"
         failed = []
@@ -397,6 +417,7 @@ class Moodle:
         if self.userid:
             pages.append(("Evidencias", self._evidence_url(), "files"))
             pages.append(("Perfil", f"{self.base}user/edit.php?id={self.userid}&returnto=profile", "imagefile"))
+        pages.append(("Calendario", self.base + "calendar/import.php", "importfile"))
         for label, url, field in pages:
             r = self.s.get(url, timeout=30)
             html = r.text
