@@ -318,8 +318,17 @@ async def process(event, url=None):
             title = re.sub(r"\.\d{3}$", "", parts[0].name)
             links, saved, note = await asyncio.to_thread(m.finalize, ctx, raw_urls, title)
             if PUBLIC_URL and not m.token:
-                links = [(n, make_link(user, u, n)) for n, u in links]
-                note = ""
+                how = user.get("links", "ambos")
+                direct = links
+                prox = [(n, make_link(user, u, n)) for n, u in direct]
+                if how == "proxy":
+                    links = prox
+                elif how == "ambos":
+                    links = [(n, f"🇨🇺 Directo (nacional, con la sesión de Moodle abierta):\n{u}\n\n"
+                                 f"🌐 Proxy (usa datos de Internet):\n{p}")
+                             for (n, u), (_, p) in zip(direct, prox)]
+                if how != "directo" and ctx["mode"] == "evidence":
+                    note = ""
             final = f"✅ Listo: {len(links)} archivo(s) subido(s)"
             if note:
                 final += f"\n⚠️ {note}"
@@ -360,6 +369,7 @@ HELP = (
     "/repo <n> – ID del repositorio (por defecto 4)\n"
     "/zips <MB> – tamaño de cada parte (por defecto 100)\n"
     "/modo <auto|perfil|privado|evidencia> – dónde sube\n"
+    "/enlaces <directo|proxy|ambos> – tipo de enlace de descarga\n"
     "/debug – diagnóstico de tu Moodle\n"
     "\nAdmin: /add <usuario> · /ban <usuario>"
 )
@@ -432,7 +442,7 @@ async def cmd_me(event, sender):
     if not u or "host" not in u:
         await event.reply("Sin sesión. Usa /login")
         return
-    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB\n📍 Modo: {u.get('mode', 'auto')}")
+    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB\n📍 Modo: {u.get('mode', 'auto')}\n🔗 Enlaces: {u.get('links', 'ambos')}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/repo\s+(\d+)"))
@@ -447,6 +457,13 @@ async def cmd_repo(event, sender):
 async def cmd_modo(event, sender):
     db.set(sender.id, mode=event.pattern_match.group(1))
     await event.reply(f"✅ Modo de subida: {event.pattern_match.group(1)}")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/enlaces\s+(directo|proxy|ambos)"))
+@allowed_only
+async def cmd_enlaces(event, sender):
+    db.set(sender.id, links=event.pattern_match.group(1))
+    await event.reply(f"✅ Tipo de enlaces: {event.pattern_match.group(1)}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/zips\s+(\d+)"))
