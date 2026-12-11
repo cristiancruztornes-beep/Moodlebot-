@@ -4,6 +4,7 @@ Métodos de subida (se prueban en este orden):
   1) Web service            -> si el servidor entrega token.
   2) Archivos privados      -> user/files.php
   3) Evidencias (Plan de aprendizaje) -> admin/tool/lp/user_evidence_edit.php
+  4) Perfil (borrador de la foto de perfil) -> user/edit.php
 Todos usan el mismo endpoint de subida (repository_ajax.php?action=upload).
 """
 import re
@@ -160,13 +161,27 @@ class Moodle:
         ctx["mode"] = "evidence"
         return ctx
 
-    def prepare(self):
-        """Devuelve el contexto de subida usando el primer método que funcione."""
-        if self.token:
+    def _prepare_profile(self):
+        if not self.userid:
+            raise MoodleError("no pude detectar tu ID de usuario")
+        r = self.s.get(f"{self.base}user/edit.php?id={self.userid}&returnto=profile", timeout=30)
+        if r.status_code != 200 or "login/index.php" in r.url:
+            raise MoodleError(f"editar perfil no disponible (HTTP {r.status_code})")
+        ctx = self._parse_fm(r, "imagefile")
+        ctx["mode"] = "profile"
+        return ctx
+
+    def prepare(self, mode="auto"):
+        """Devuelve el contexto de subida. mode: auto | perfil | privado | evidencia."""
+        if self.token and mode == "auto":
             return {"mode": "ws", "itemid": 0, "maxbytes": 0}
+        methods = {"privado": (self._prepare_private, "Archivos privados"),
+                   "evidencia": (self._prepare_evidence, "Evidencias"),
+                   "perfil": (self._prepare_profile, "Perfil")}
+        order = [mode] if mode in methods else ["privado", "evidencia", "perfil"]
         errors = []
-        for fn, label in ((self._prepare_private, "Archivos privados"),
-                          (self._prepare_evidence, "Evidencias")):
+        for key in order:
+            fn, label = methods[key]
             try:
                 return fn()
             except Exception as e:
@@ -230,6 +245,10 @@ class Moodle:
         mode = ctx["mode"]
         if mode == "evidence":
             return self._finalize_evidence(ctx, uploaded, title)
+        if mode == "profile":
+            # Se queda como borrador (no se toca tu foto de perfil)
+            return (list(uploaded), True,
+                    "Los archivos quedan como borrador de tu perfil y Moodle los borra a los pocos días.")
         saved = self._save_private(ctx)
         links = [(n, self._direct(u, saved)) for n, u in uploaded]
         note = "" if saved else "No pude confirmar el guardado; los enlaces son de borrador y caducan."
@@ -305,6 +324,7 @@ class Moodle:
         pages = [("Archivos privados", self.base + "user/files.php", "files_filemanager")]
         if self.userid:
             pages.append(("Evidencias", self._evidence_url(), "files"))
+            pages.append(("Perfil", f"{self.base}user/edit.php?id={self.userid}&returnto=profile", "imagefile"))
         for label, url, field in pages:
             r = self.s.get(url, timeout=30)
             html = r.text

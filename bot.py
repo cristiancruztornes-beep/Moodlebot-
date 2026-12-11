@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import re
@@ -8,7 +10,10 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
+
+from cryptography.fernet import Fernet
+from yarl import URL
 
 import aiohttp
 from aiohttp import web
@@ -24,6 +29,10 @@ ADMIN = os.environ.get("ADMIN", "").lstrip("@").lower()  # username o ID numéri
 DATA_DIR = Path(os.environ.get("DATA_DIR", "."))
 DEFAULT_PART_MB = int(os.environ.get("PART_MB", "100"))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
+
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+# Clave derivada del BOT_TOKEN: los enlaces siguen válidos tras reiniciar el servicio
+FERNET = Fernet(base64.urlsafe_b64encode(hashlib.sha256(BOT_TOKEN.encode()).digest()))
 
 client = TelegramClient(StringSession(), API_ID, API_HASH)
 client.parse_mode = None
@@ -193,6 +202,68 @@ def split_file(path, part_size, job):
     return parts
 
 
+# ---------------------------------------------------------------- enlaces con proxy
+def make_link(user, file_url, name):
+    """Enlace público que descarga sin sesión: este servidor inicia sesión por ti."""
+    payload = json.dumps({"h": user["host"], "u": user["user"],
+                          "p": user["password"], "f": file_url})
+    token = FERNET.encrypt(payload.encode()).decode()
+    return f"{PUBLIC_URL}/d/{token}/{quote(name, safe='')}"
+
+
+_cookie_cache = {}  # token -> (momento, cookies)
+
+
+async def get_cookies(token, data):
+    hit = _cookie_cache.get(token)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    m = Moodle(data["h"], data["u"], data["p"])
+    await asyncio.to_thread(m.login)
+    cookies = m.s.cookies.get_dict()
+    _cookie_cache[token] = (time.time(), cookies)
+    return cookies
+
+
+async def proxy_download(request):
+    token = request.match_info["token"]
+    try:
+        data = json.loads(FERNET.decrypt(token.encode()))
+    except Exception:
+        return web.Response(status=404, text="Enlace inválido")
+    try:
+        cookies = await get_cookies(token, data)
+    except Exception:
+        return web.Response(status=502, text="No pude iniciar sesión en Moodle")
+
+    base = data["h"] if data["h"].startswith("http") else "https://" + data["h"]
+    headers = {"User-Agent": UA}
+    if request.headers.get("Range"):
+        headers["Range"] = request.headers["Range"]
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30)
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers,
+                                     cookie_jar=aiohttp.CookieJar(unsafe=True)) as s:
+        s.cookie_jar.update_cookies(cookies, URL(base))
+        async with s.get(data["f"], allow_redirects=True) as up:
+            ctype = up.headers.get("Content-Type", "")
+            if up.status >= 400 or ctype.startswith("text/html"):
+                _cookie_cache.pop(token, None)
+                return web.Response(status=502, text="Moodle no entregó el archivo")
+            name = unquote(request.match_info["name"]) or "archivo"
+            h = {"Content-Type": ctype or "application/octet-stream",
+                 "Content-Disposition": "attachment; filename*=UTF-8''" + quote(name),
+                 "Accept-Ranges": "bytes"}
+            for k in ("Content-Length", "Content-Range"):
+                if k in up.headers:
+                    h[k] = up.headers[k]
+            resp = web.StreamResponse(status=up.status, headers=h)
+            await resp.prepare(request)
+            async for chunk in up.content.iter_chunked(1 << 20):
+                await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+
+
 # ---------------------------------------------------------------- flujo principal
 async def process(event, url=None):
     uid = event.sender_id
@@ -226,7 +297,7 @@ async def process(event, url=None):
             job.start("🔐 Conectando a Moodle", path.name)
             m = Moodle(user["host"], user["user"], user["password"], user.get("repo", 4))
             await asyncio.to_thread(m.login)
-            ctx = await asyncio.to_thread(m.prepare)
+            ctx = await asyncio.to_thread(m.prepare, user.get("mode", "auto"))
 
             # 3) cortar si hace falta
             part_size = user.get("part_mb", DEFAULT_PART_MB) * 1024 * 1024
@@ -246,6 +317,9 @@ async def process(event, url=None):
 
             title = re.sub(r"\.\d{3}$", "", parts[0].name)
             links, saved, note = await asyncio.to_thread(m.finalize, ctx, raw_urls, title)
+            if PUBLIC_URL and not m.token:
+                links = [(n, make_link(user, u, n)) for n, u in links]
+                note = ""
             final = f"✅ Listo: {len(links)} archivo(s) subido(s)"
             if note:
                 final += f"\n⚠️ {note}"
@@ -285,6 +359,7 @@ HELP = (
     "/me – ver tu configuración\n"
     "/repo <n> – ID del repositorio (por defecto 4)\n"
     "/zips <MB> – tamaño de cada parte (por defecto 100)\n"
+    "/modo <auto|perfil|privado|evidencia> – dónde sube\n"
     "/debug – diagnóstico de tu Moodle\n"
     "\nAdmin: /add <usuario> · /ban <usuario>"
 )
@@ -357,7 +432,7 @@ async def cmd_me(event, sender):
     if not u or "host" not in u:
         await event.reply("Sin sesión. Usa /login")
         return
-    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB")
+    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB\n📍 Modo: {u.get('mode', 'auto')}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/repo\s+(\d+)"))
@@ -365,6 +440,13 @@ async def cmd_me(event, sender):
 async def cmd_repo(event, sender):
     db.set(sender.id, repo=int(event.pattern_match.group(1)))
     await event.reply("✅ Repo ID actualizado")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/modo\s+(auto|perfil|privado|evidencia)"))
+@allowed_only
+async def cmd_modo(event, sender):
+    db.set(sender.id, mode=event.pattern_match.group(1))
+    await event.reply(f"✅ Modo de subida: {event.pattern_match.group(1)}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/zips\s+(\d+)"))
@@ -424,6 +506,7 @@ async def start_web():
     app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
+    app.router.add_get("/d/{token}/{name:.*}", proxy_download)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", "10000"))

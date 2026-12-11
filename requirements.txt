@@ -3,3 +3,4 @@ aiohttp
 requests
 requests-toolbelt
 beautifulsoup4
+cryptography
