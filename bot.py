@@ -287,6 +287,17 @@ async def get_session(uid, user):
     return m, ctx, None
 
 
+def is_storage_error(ex):
+    t = str(ex).lower()
+    return any(k in t for k in ("pool", "dataroot", "almacén", "almacen", "disk space"))
+
+
+STORAGE_HINT = (
+    "\n\n💡 Es un fallo de almacenamiento del servidor de Moodle, no del tamaño. "
+    "Reintentar el mismo archivo da el mismo error. Prueba otro tamaño de partes, por ejemplo "
+    "/zips 3 (así cada parte tiene un contenido distinto y a veces sí pasa), o inténtalo más tarde."
+)
+
 # ---------------------------------------------------------------- flujo principal
 async def process(event, url=None):
     uid = event.sender_id
@@ -342,7 +353,7 @@ async def process(event, url=None):
                     except Cancelled:
                         raise
                     except Exception as ex:
-                        if attempt == 3:
+                        if attempt == 3 or is_storage_error(ex):
                             raise
                         job.start(f"☁️ Subiendo {i}/{len(parts)}", p.name, p.stat().st_size)
                         job.extra = f"\n⚠️ Falló ({str(ex)[:80]}). Reintento {attempt + 1}/3..."
@@ -394,10 +405,10 @@ async def process(event, url=None):
             final = "🚫 Cancelado"
         except MoodleError as e:
             sessions.pop(uid, None)
-            final = f"❌ Moodle: {e}"
+            final = f"❌ Moodle: {e}" + (STORAGE_HINT if is_storage_error(e) else "")
         except Exception as e:
             sessions.pop(uid, None)
-            final = f"❌ Error: {type(e).__name__}: {e}"
+            final = f"❌ Error: {type(e).__name__}: {e}" + (STORAGE_HINT if is_storage_error(e) else "")
         finally:
             job.done = True
             tick.cancel()

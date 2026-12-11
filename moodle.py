@@ -268,7 +268,7 @@ class Moodle:
             # Se queda como borrador (no se guarda ningún formulario)
             donde = "tu perfil" if mode == "profile" else "el calendario"
             return (list(uploaded), True,
-                    f"Los archivos quedan como borrador de {donde} y Moodle los borra a los pocos días.")
+                    f"Los archivos quedan como borrador en {donde} y Moodle los borra a los pocos días.")
         saved = self._save_private(ctx)
         links = [(n, self._direct(u, saved)) for n, u in uploaded]
         note = "" if saved else "No pude confirmar el guardado; los enlaces son de borrador y caducan."
