@@ -341,8 +341,16 @@ async def process(event, url=None):
 
             # 4) subir
             raw_urls = []
+            disguised = {}
             for i, p in enumerate(parts, 1):
-                job.start(f"☁️ Subiendo {i}/{len(parts)}", p.name, p.stat().st_size)
+                shown = p.name
+                if user.get("mask"):
+                    # Se sube con nombre de sticker; el nombre real se restaura en el enlace de Render
+                    newp = p.with_name(f"{uuid.uuid4().hex[:10]}.webp")
+                    p.rename(newp)
+                    disguised[newp.name] = shown
+                    p = newp
+                job.start(f"☁️ Subiendo {i}/{len(parts)}", shown, p.stat().st_size)
                 raw = None
                 for attempt in range(1, 4):
                     try:
@@ -355,7 +363,7 @@ async def process(event, url=None):
                     except Exception as ex:
                         if attempt == 3 or is_storage_error(ex):
                             raise
-                        job.start(f"☁️ Subiendo {i}/{len(parts)}", p.name, p.stat().st_size)
+                        job.start(f"☁️ Subiendo {i}/{len(parts)}", shown, p.stat().st_size)
                         job.extra = f"\n⚠️ Falló ({str(ex)[:80]}). Reintento {attempt + 1}/3..."
                         await asyncio.sleep(5)
                 raw_urls.append((p.name, raw))
@@ -374,6 +382,11 @@ async def process(event, url=None):
                         sess["names"] = [n for n in sess["names"] if n in present]
             title = re.sub(r"\.\d{3}$", "", parts[0].name)
             links, saved, note = await asyncio.to_thread(m.finalize, ctx, raw_urls, title)
+            links = [(disguised.get(n, n), u) for n, u in links]
+            if disguised:
+                note = (note + "\n" if note else "") + (
+                    "🎭 Disfraz activo: el enlace directo de Moodle baja con otro nombre "
+                    "(renómbralo tú); el de Render lo restaura solo.")
             if PUBLIC_URL and not m.token:
                 how = user.get("links", "ambos")
                 direct = links
@@ -443,6 +456,7 @@ HELP = (
     "/modo <auto|perfil|calendario|privado|evidencia> – dónde sube\n"
     "/enlaces <directo|proxy|ambos> – tipo de enlace de descarga\n"
     "/archivos – ver y eliminar lo que subiste\n"
+    "/disfraz <on|off> – subir con nombre de sticker\n"
     "/debug – diagnóstico de tu Moodle\n"
     "\nAdmin: /add <usuario> · /ban <usuario>"
 )
@@ -515,7 +529,7 @@ async def cmd_me(event, sender):
     if not u or "host" not in u:
         await event.reply("Sin sesión. Usa /login")
         return
-    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB\n📍 Modo: {u.get('mode', 'auto')}\n🔗 Enlaces: {u.get('links', 'ambos')}")
+    await event.reply(f"🌐 {u['host']}\n👤 {u['user']}\n📦 Repo ID: {u['repo']}\n✂️ Partes: {u['part_mb']} MB\n📍 Modo: {u.get('mode', 'auto')}\n🔗 Enlaces: {u.get('links', 'ambos')}\n🎭 Disfraz: {'on' if u.get('mask') else 'off'}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/repo\s+(\d+)"))
@@ -537,6 +551,15 @@ async def cmd_modo(event, sender):
 async def cmd_enlaces(event, sender):
     db.set(sender.id, links=event.pattern_match.group(1))
     await event.reply(f"✅ Tipo de enlaces: {event.pattern_match.group(1)}")
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/disfraz\s+(on|off)"))
+@allowed_only
+async def cmd_disfraz(event, sender):
+    on = event.pattern_match.group(1) == "on"
+    db.set(sender.id, mask=on)
+    await event.reply("🎭 Disfraz " + ("activado: subo los archivos con nombre de sticker (.webp)." if on
+                                       else "desactivado."))
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/zips\s+(\d+)"))
