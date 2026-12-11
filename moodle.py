@@ -209,11 +209,13 @@ class Moodle:
                 enc, lambda m: progress and progress(m.bytes_read, m.len))
             r = self.s.post(self.base + "repository/repository_ajax.php?action=upload",
                             data=mon, headers={"Content-Type": enc.content_type},
-                            timeout=None)
+                            timeout=(30, 900))
         try:
             data = r.json()
         except Exception:
             raise MoodleError(f"Respuesta inválida al subir (HTTP {r.status_code})")
+        if data.get("event") == "fileexists" and data.get("existingfile"):
+            return data["existingfile"]["url"].replace("\\", "")  # ya estaba subido
         if "error" in data:
             raise MoodleError(str(data["error"]))
         return data["url"].replace("\\", "")
@@ -313,9 +315,79 @@ class Moodle:
                     url = url.replace("pluginfile.php", "webservice/pluginfile.php") + (
                         ("&" if "?" in url else "?") + "token=" + self.token)
                 links.append((name, url))
+        ctx["eid"] = eid
         if not eid or not links:
             raise MoodleError("Subí el archivo pero no pude confirmar la evidencia")
         return links, True, "Estos enlaces requieren tener la sesión de Moodle abierta en el navegador."
+
+    def draft_files(self, ctx):
+        """Archivos que hay ahora mismo en el borrador (o None si no se pudo leer)."""
+        return self._draft_names(ctx["sesskey"], ctx)
+
+    # ---------- eliminar ----------
+    def delete(self, e):
+        """Elimina lo subido. e = entrada del historial. Devuelve (ok, mensaje)."""
+        try:
+            if e["mode"] == "evidence":
+                return self._delete_evidence(e)
+            if e["mode"] == "profile":
+                return self._delete_profile(e)
+        except Exception as ex:
+            return False, f"{type(ex).__name__}: {ex}"
+        return False, "Este modo de subida no permite eliminar desde el bot"
+
+    def _sesskey_from(self, url):
+        r = self.s.get(url, timeout=30)
+        sk = BeautifulSoup(r.text, "html.parser").find("input", attrs={"name": "sesskey"})
+        return sk["value"] if sk else _first(r'"sesskey"\s*:\s*"(\w+)"', r.text)
+
+    def _delete_evidence(self, e):
+        sk = self._sesskey_from(f"{self.base}admin/tool/lp/user_evidence_list.php?userid={self.userid}")
+        if not sk:
+            return False, "No pude obtener el sesskey"
+        payload = [{"index": 0, "methodname": "core_competency_delete_user_evidence",
+                    "args": {"id": int(e["eid"])}}]
+        r = self.s.post(f"{self.base}lib/ajax/service.php?sesskey={sk}&info=core_competency_delete_user_evidence",
+                        json=payload, timeout=60)
+        res = r.json()
+        if isinstance(res, list) and res and res[0].get("error") is False:
+            return True, "Evidencia eliminada"
+        msg = ""
+        if isinstance(res, list) and res and isinstance(res[0].get("exception"), dict):
+            msg = res[0]["exception"].get("message", "")
+        return False, msg or "Moodle rechazó la eliminación"
+
+    def _draft_names(self, sk, e):
+        """Nombres de archivo que siguen en el borrador, o None si no se pudo leer."""
+        try:
+            r = self.s.post(f"{self.base}repository/draftfiles_ajax.php?action=list",
+                            data={"sesskey": sk, "client_id": e["client_id"],
+                                  "filepath": "/", "itemid": e["itemid"]}, timeout=30)
+            data = r.json()
+            return {f.get("filename") for f in data.get("list", [])}
+        except Exception:
+            return None
+
+    def _delete_profile(self, e):
+        sk = self._sesskey_from(f"{self.base}user/edit.php?id={self.userid}&returnto=profile")
+        if not sk:
+            return False, "No pude obtener el sesskey"
+        failed = []
+        for name in e["files"]:
+            gone = False
+            for action in ("dodelete", "delete"):
+                self.s.post(f"{self.base}repository/draftfiles_ajax.php?action={action}",
+                            data={"sesskey": sk, "client_id": e["client_id"], "filepath": "/",
+                                  "itemid": e["itemid"], "filename": name}, timeout=60)
+                names = self._draft_names(sk, e)
+                if names is not None and name not in names:
+                    gone = True
+                    break
+            if not gone:
+                failed.append(name)
+        if failed:
+            return False, "No pude confirmar el borrado de: " + ", ".join(failed)
+        return True, "Borrador eliminado"
 
     # ---------- diagnóstico ----------
     def diagnose(self):

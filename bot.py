@@ -264,6 +264,29 @@ async def proxy_download(request):
             return resp
 
 
+# Sesión y borrador de perfil reutilizados entre subidas seguidas del mismo usuario:
+# así no se abre un borrador ni un login nuevo por cada parte.
+sessions = {}  # uid -> {"m", "ctx", "mode", "t", "names"}
+SESSION_TTL = 20 * 60
+
+
+async def get_session(uid, user):
+    mode = user.get("mode", "auto")
+    s = sessions.get(uid)
+    if s and s["mode"] == mode and time.time() - s["t"] < SESSION_TTL:
+        s["t"] = time.time()
+        return s["m"], s["ctx"], s
+    sessions.pop(uid, None)
+    m = Moodle(user["host"], user["user"], user["password"], user.get("repo", 4))
+    await asyncio.to_thread(m.login)
+    ctx = await asyncio.to_thread(m.prepare, mode)
+    if ctx["mode"] == "profile":
+        s = {"m": m, "ctx": ctx, "mode": mode, "t": time.time(), "names": []}
+        sessions[uid] = s
+        return m, ctx, s
+    return m, ctx, None
+
+
 # ---------------------------------------------------------------- flujo principal
 async def process(event, url=None):
     uid = event.sender_id
@@ -281,6 +304,7 @@ async def process(event, url=None):
         workdir = Path(tempfile.mkdtemp(prefix="job_"))
         final = ""
         links = []
+        entry = None
         try:
             # 1) obtener el archivo
             if url:
@@ -295,9 +319,7 @@ async def process(event, url=None):
 
             # 2) conectar a Moodle
             job.start("🔐 Conectando a Moodle", path.name)
-            m = Moodle(user["host"], user["user"], user["password"], user.get("repo", 4))
-            await asyncio.to_thread(m.login)
-            ctx = await asyncio.to_thread(m.prepare, user.get("mode", "auto"))
+            m, ctx, sess = await get_session(uid, user)
 
             # 3) cortar si hace falta
             part_size = user.get("part_mb", DEFAULT_PART_MB) * 1024 * 1024
@@ -310,11 +332,35 @@ async def process(event, url=None):
             raw_urls = []
             for i, p in enumerate(parts, 1):
                 job.start(f"☁️ Subiendo {i}/{len(parts)}", p.name, p.stat().st_size)
-                raw = await asyncio.to_thread(
-                    m.upload, p, ctx, lambda c, t: job.set(c, t))
+                raw = None
+                for attempt in range(1, 4):
+                    try:
+                        raw = await asyncio.to_thread(
+                            m.upload, p, ctx, lambda c, t: job.set(c, t))
+                        job.extra = ""
+                        break
+                    except Cancelled:
+                        raise
+                    except Exception as ex:
+                        if attempt == 3:
+                            raise
+                        job.start(f"☁️ Subiendo {i}/{len(parts)}", p.name, p.stat().st_size)
+                        job.extra = f"\n⚠️ Falló ({str(ex)[:80]}). Reintento {attempt + 1}/3..."
+                        await asyncio.sleep(5)
                 raw_urls.append((p.name, raw))
                 p.unlink()
 
+            warn = ""
+            if sess is not None:
+                sess["names"] += [unquote(u.split("?")[0].rsplit("/", 1)[-1]) for _, u in raw_urls]
+                present = await asyncio.to_thread(m.draft_files, ctx)
+                if present is not None:
+                    missing = [n for n in sess["names"] if n not in present]
+                    if missing:
+                        warn = ("\n⚠️ Moodle borró estas partes del borrador: " + ", ".join(missing)
+                                + ".\nEn este modo parece conservar solo " + str(len(present))
+                                + " archivo(s). Para varias partes usa /modo evidencia.")
+                        sess["names"] = [n for n in sess["names"] if n in present]
             title = re.sub(r"\.\d{3}$", "", parts[0].name)
             links, saved, note = await asyncio.to_thread(m.finalize, ctx, raw_urls, title)
             if PUBLIC_URL and not m.token:
@@ -329,14 +375,28 @@ async def process(event, url=None):
                              for (n, u), (_, p) in zip(direct, prox)]
                 if how != "directo" and ctx["mode"] == "evidence":
                     note = ""
+            if ctx["mode"] in ("profile", "evidence"):
+                entry = {
+                    "id": uuid.uuid4().hex[:6], "title": title, "mode": ctx["mode"],
+                    "t": time.time(), "itemid": ctx["itemid"],
+                    "client_id": ctx.get("client_id"), "eid": ctx.get("eid"),
+                    "files": [unquote(u.split("?")[0].rsplit("/", 1)[-1]) for _, u in raw_urls],
+                }
+                hist = db.data.setdefault("history", {}).setdefault(str(uid), [])
+                hist.append(entry)
+                del hist[:-30]
+                db.save()
             final = f"✅ Listo: {len(links)} archivo(s) subido(s)"
+            final += warn
             if note:
                 final += f"\n⚠️ {note}"
         except Cancelled:
             final = "🚫 Cancelado"
         except MoodleError as e:
+            sessions.pop(uid, None)
             final = f"❌ Moodle: {e}"
         except Exception as e:
+            sessions.pop(uid, None)
             final = f"❌ Error: {type(e).__name__}: {e}"
         finally:
             job.done = True
@@ -350,12 +410,13 @@ async def process(event, url=None):
             pass
         if links:
             text = "\n\n".join(f"📄 {n}\n{u}" for n, u in links)
+            btn = [Button.inline("🗑 Eliminar de Moodle", f"x:{entry['id']}".encode())] if entry else None
             if len(text) < 3500:
-                await event.reply(text)
+                await event.reply(text, buttons=btn)
             else:
                 f = DATA_DIR / f"links_{uuid.uuid4().hex[:6]}.txt"
                 f.write_text("\n".join(u for _, u in links))
-                await event.reply("🔗 Enlaces:", file=str(f))
+                await event.reply("🔗 Enlaces:", file=str(f), buttons=btn)
                 f.unlink()
 
 
@@ -370,6 +431,7 @@ HELP = (
     "/zips <MB> – tamaño de cada parte (por defecto 100)\n"
     "/modo <auto|perfil|privado|evidencia> – dónde sube\n"
     "/enlaces <directo|proxy|ambos> – tipo de enlace de descarga\n"
+    "/archivos – ver y eliminar lo que subiste\n"
     "/debug – diagnóstico de tu Moodle\n"
     "\nAdmin: /add <usuario> · /ban <usuario>"
 )
@@ -471,6 +533,77 @@ async def cmd_enlaces(event, sender):
 async def cmd_zips(event, sender):
     db.set(sender.id, part_mb=max(1, int(event.pattern_match.group(1))))
     await event.reply("✅ Tamaño de partes actualizado")
+
+
+async def delete_entry(uid, entry):
+    user = db.get(uid)
+    m = Moodle(user["host"], user["user"], user["password"], user.get("repo", 4))
+    await asyncio.to_thread(m.login)
+    return await asyncio.to_thread(m.delete, entry)
+
+
+def history(uid):
+    return db.data.setdefault("history", {}).setdefault(str(uid), [])
+
+
+@client.on(events.NewMessage(incoming=True, pattern=r"^/archivos"))
+@allowed_only
+async def cmd_archivos(event, sender):
+    hist = history(sender.id)
+    if not hist:
+        await event.reply("No tengo subidas guardadas para borrar.")
+        return
+    rows, lines = [], []
+    for i, e in enumerate(reversed(hist[-10:]), 1):
+        when = time.strftime("%d/%m %H:%M", time.localtime(e["t"]))
+        lines.append(f"{i}. {e['title']} ({e['mode']}, {when})")
+        rows.append([Button.inline(f"🗑 {i}. {e['title'][:30]}", f"x:{e['id']}".encode())])
+    rows.append([Button.inline("🗑 Borrar todo", b"xa")])
+    await event.reply("📦 Tus subidas recientes:\n\n" + "\n".join(lines), buttons=rows)
+
+
+@client.on(events.CallbackQuery(pattern=rb"x:(\w+)"))
+async def on_delete(event):
+    sender = await event.get_sender()
+    if not is_allowed(sender):
+        return
+    eid = event.pattern_match.group(1).decode()
+    hist = history(sender.id)
+    entry = next((e for e in hist if e["id"] == eid), None)
+    if not entry:
+        await event.answer("Ya no está en mi historial", alert=True)
+        return
+    await event.answer("Eliminando...")
+    try:
+        ok, msg = await delete_entry(sender.id, entry)
+    except Exception as ex:
+        ok, msg = False, f"{type(ex).__name__}: {ex}"
+    if ok:
+        hist.remove(entry)
+        db.save()
+    await client.send_message(event.chat_id, f"{'✅' if ok else '❌'} {entry['title']}: {msg}")
+
+
+@client.on(events.CallbackQuery(pattern=rb"xa"))
+async def on_delete_all(event):
+    sender = await event.get_sender()
+    if not is_allowed(sender):
+        return
+    await event.answer("Eliminando todo...")
+    hist = history(sender.id)
+    done = failed = 0
+    for entry in list(hist):
+        try:
+            ok, _ = await delete_entry(sender.id, entry)
+        except Exception:
+            ok = False
+        if ok:
+            hist.remove(entry)
+            done += 1
+        else:
+            failed += 1
+    db.save()
+    await client.send_message(event.chat_id, f"🗑 Eliminados: {done} · Fallidos: {failed}")
 
 
 @client.on(events.NewMessage(incoming=True, pattern=r"^/(add|ban)\s+@?(\S+)"))
